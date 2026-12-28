@@ -1,22 +1,435 @@
 import 'dart:async';
 import 'dart:math';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 
 /// Optimization modes for BlurHash decoder
 enum BlurHashOptimizationMode {
-  /// Original algorithm
+  /// Original reference algorithm
   none,
 
-  /// Optimized with better cache locality
+  /// Separable 2D DCT with Float32x4 SIMD and degree-4 Remez sRGB (<= 1 LSB)
   standard,
 
-  /// Approximation with faster sRGB conversion + cache locality
-  approximation
+  /// Nyquist-Adaptive Spectral Lattice with analytic sRGB toe guard and
+  /// fixed-point separable upsampling (fastest for larger placeholders)
+  approximation,
 }
 
-// Optimized BlurHash decode implementation
+const _digitCharacters =
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#\$%*+,-.:;=?@[]^_{|}~";
+
+final Int8List _base83Lookup = _createBase83Lookup();
+final Float64List _srgbToLinearTable = _createSrgbToLinearTable();
+
+Int8List _createBase83Lookup() {
+  final table = Int8List(128)..fillRange(0, 128, -1);
+  for (int i = 0; i < _digitCharacters.length; i++) {
+    table[_digitCharacters.codeUnitAt(i)] = i;
+  }
+  return table;
+}
+
+Float64List _createSrgbToLinearTable() {
+  final table = Float64List(256);
+  for (int i = 0; i < 256; i++) {
+    final v = i / 255.0;
+    table[i] =
+        v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4).toDouble();
+  }
+  return table;
+}
+
+// Degree-4 Remez minimax polynomial constants for linear -> sRGB (<= 1 LSB error)
+final Float32x4 _vZero = Float32x4.splat(0.0);
+final Float32x4 _vOne = Float32x4.splat(1.0);
+final Float32x4 _vToe = Float32x4.splat(0.0031308);
+final Float32x4 _vToeScale = Float32x4.splat(3294.6);
+final Float32x4 _vHalf = Float32x4.splat(0.5);
+final Float32x4 _vC4 = Float32x4.splat(-66.1936764);
+final Float32x4 _vC3 = Float32x4.splat(188.0176312);
+final Float32x4 _vC2 = Float32x4.splat(-222.5224560);
+final Float32x4 _vC1 = Float32x4.splat(364.7548668);
+final Float32x4 _vC0 = Float32x4.splat(-9.1680039);
+final Float32x4 _v255 = Float32x4.splat(255.0);
+
+@pragma('vm:prefer-inline')
+int _remezLinearToSrgbScalar(double v) {
+  if (v <= 0.0) return 0;
+  if (v >= 1.0) return 255;
+  if (v <= 0.0031308) return (v * 3294.6 + 0.5).toInt();
+  final u = sqrt(v);
+  var p = -66.1936764;
+  p = p * u + 188.0176312;
+  p = p * u - 222.5224560;
+  p = p * u + 364.7548668;
+  p = p * u - 9.1680039;
+  final iv = (p + 0.5).toInt();
+  return iv < 0 ? 0 : (iv > 255 ? 255 : iv);
+}
+
+@pragma('vm:prefer-inline')
+Float32x4 _remezLinearToSrgbSimd(Float32x4 v) {
+  final vc = v.clamp(_vZero, _vOne);
+  final u = vc.sqrt();
+  var p = _vC4 * u + _vC3;
+  p = p * u + _vC2;
+  p = p * u + _vC1;
+  p = p * u + _vC0;
+  final lin = vc * _vToeScale;
+  final mask = vc.lessThanOrEqual(_vToe);
+  final sel = mask.select(lin, p);
+  return (sel + _vHalf).clamp(_vZero, _v255);
+}
+
+class _ParsedBlurHash {
+  const _ParsedBlurHash({
+    required this.numX,
+    required this.numY,
+    required this.colR,
+    required this.colG,
+    required this.colB,
+    required this.clipsToe,
+  });
+
+  final int numX;
+  final int numY;
+  final Float32List colR;
+  final Float32List colG;
+  final Float32List colB;
+  final bool clipsToe;
+}
+
+_ParsedBlurHash _parseBlurHash(String blurHash, double punch) {
+  _validateBlurHash(blurHash);
+
+  final sizeFlag = _decode83Range(blurHash, 0, 1);
+  final numY = (sizeFlag ~/ 9) + 1;
+  final numX = (sizeFlag % 9) + 1;
+
+  final quantisedMaximumValue = _decode83Range(blurHash, 1, 2);
+  final adjustedPunch = ((quantisedMaximumValue + 1) / 166.0) * punch;
+
+  final total = numX * numY;
+  final colR = Float32List(total);
+  final colG = Float32List(total);
+  final colB = Float32List(total);
+
+  final dcValue = _decode83Range(blurHash, 2, 6);
+  colR[0] = _srgbToLinearTable[(dcValue >> 16) & 255];
+  colG[0] = _srgbToLinearTable[(dcValue >> 8) & 255];
+  colB[0] = _srgbToLinearTable[dcValue & 255];
+
+  double acAbsR = 0.0;
+  double acAbsG = 0.0;
+  double acAbsB = 0.0;
+  for (int i = 1; i < total; i++) {
+    final value = _decode83Range(blurHash, 4 + i * 2, 6 + i * 2);
+    final qr = (value ~/ 361) - 9;
+    final qg = ((value ~/ 19) % 19) - 9;
+    final qb = (value % 19) - 9;
+
+    final r = (qr / 9.0) * (qr.abs() / 9.0) * adjustedPunch;
+    final g = (qg / 9.0) * (qg.abs() / 9.0) * adjustedPunch;
+    final b = (qb / 9.0) * (qb.abs() / 9.0) * adjustedPunch;
+
+    colR[i] = r;
+    colG[i] = g;
+    colB[i] = b;
+
+    acAbsR += r.abs();
+    acAbsG += g.abs();
+    acAbsB += b.abs();
+  }
+
+  // Analytic lower bound: detect if any channel can cross the sRGB dark toe (0.0031308)
+  final clipsToe = (colR[0] - acAbsR <= 0.0031308) ||
+      (colG[0] - acAbsG <= 0.0031308) ||
+      (colB[0] - acAbsB <= 0.0031308);
+
+  return _ParsedBlurHash(
+    numX: numX,
+    numY: numY,
+    colR: colR,
+    colG: colG,
+    colB: colB,
+    clipsToe: clipsToe,
+  );
+}
+
+Uint8List _decodeSimdRemez(_ParsedBlurHash parsed, int width, int height) {
+  final numX = parsed.numX;
+  final numY = parsed.numY;
+  final colR = parsed.colR;
+  final colG = parsed.colG;
+  final colB = parsed.colB;
+
+  final blocks = width >> 2;
+  final remStart = blocks << 2;
+  final rem = width - remStart;
+
+  // Pack X cosine basis in 4-pixel Float32x4 blocks for SIMD execution
+  final cosX4 = Float32x4List(blocks * numX);
+  for (int b = 0; b < blocks; b++) {
+    final x0 = b << 2;
+    final base = b * numX;
+    cosX4[base] = _vOne;
+    for (int i = 1; i < numX; i++) {
+      final f = pi * i / width;
+      cosX4[base + i] = Float32x4(
+        cos(f * x0),
+        cos(f * (x0 + 1)),
+        cos(f * (x0 + 2)),
+        cos(f * (x0 + 3)),
+      );
+    }
+  }
+
+  final cosXTail = rem > 0 ? Float32List(rem * numX) : null;
+  if (cosXTail != null) {
+    for (int rx = 0; rx < rem; rx++) {
+      final x = remStart + rx;
+      final base = rx * numX;
+      cosXTail[base] = 1.0;
+      for (int i = 1; i < numX; i++) {
+        cosXTail[base + i] = cos((pi * x * i) / width);
+      }
+    }
+  }
+
+  final cosY = Float32List(height * numY);
+  for (int y = 0; y < height; y++) {
+    final base = y * numY;
+    cosY[base] = 1.0;
+    for (int j = 1; j < numY; j++) {
+      cosY[base + j] = cos((pi * y * j) / height);
+    }
+  }
+
+  final rowR = Float32List(numX);
+  final rowG = Float32List(numX);
+  final rowB = Float32List(numX);
+  final rowR4 = List<Float32x4>.filled(numX, _vZero);
+  final rowG4 = List<Float32x4>.filled(numX, _vZero);
+  final rowB4 = List<Float32x4>.filled(numX, _vZero);
+
+  final pixels = Uint8List(width * height * 4);
+  int p = 0;
+
+  for (int y = 0; y < height; y++) {
+    final yBase = y * numY;
+
+    // Separable Y reduction: collapse numY rows into numX per-row coefficients
+    for (int i = 0; i < numX; i++) {
+      double rr = colR[i];
+      double rg = colG[i];
+      double rb = colB[i];
+      for (int j = 1; j < numY; j++) {
+        final cy = cosY[yBase + j];
+        final off = j * numX + i;
+        rr += colR[off] * cy;
+        rg += colG[off] * cy;
+        rb += colB[off] * cy;
+      }
+      rowR[i] = rr;
+      rowG[i] = rg;
+      rowB[i] = rb;
+      rowR4[i] = Float32x4.splat(rr);
+      rowG4[i] = Float32x4.splat(rg);
+      rowB4[i] = Float32x4.splat(rb);
+    }
+
+    // 4-pixel SIMD X pass
+    for (int b = 0; b < blocks; b++) {
+      final base = b * numX;
+      var vr = rowR4[0];
+      var vg = rowG4[0];
+      var vb = rowB4[0];
+      for (int i = 1; i < numX; i++) {
+        final cx = cosX4[base + i];
+        vr += rowR4[i] * cx;
+        vg += rowG4[i] * cx;
+        vb += rowB4[i] * cx;
+      }
+      final sr = _remezLinearToSrgbSimd(vr);
+      final sg = _remezLinearToSrgbSimd(vg);
+      final sb = _remezLinearToSrgbSimd(vb);
+
+      pixels[p++] = sr.x.toInt();
+      pixels[p++] = sg.x.toInt();
+      pixels[p++] = sb.x.toInt();
+      pixels[p++] = 255;
+
+      pixels[p++] = sr.y.toInt();
+      pixels[p++] = sg.y.toInt();
+      pixels[p++] = sb.y.toInt();
+      pixels[p++] = 255;
+
+      pixels[p++] = sr.z.toInt();
+      pixels[p++] = sg.z.toInt();
+      pixels[p++] = sb.z.toInt();
+      pixels[p++] = 255;
+
+      pixels[p++] = sr.w.toInt();
+      pixels[p++] = sg.w.toInt();
+      pixels[p++] = sb.w.toInt();
+      pixels[p++] = 255;
+    }
+
+    // Scalar tail for width % 4 != 0
+    if (cosXTail != null) {
+      for (int rx = 0; rx < rem; rx++) {
+        final base = rx * numX;
+        double r = rowR[0];
+        double g = rowG[0];
+        double b = rowB[0];
+        for (int i = 1; i < numX; i++) {
+          final cx = cosXTail[base + i];
+          r += rowR[i] * cx;
+          g += rowG[i] * cx;
+          b += rowB[i] * cx;
+        }
+        pixels[p++] = _remezLinearToSrgbScalar(r);
+        pixels[p++] = _remezLinearToSrgbScalar(g);
+        pixels[p++] = _remezLinearToSrgbScalar(b);
+        pixels[p++] = 255;
+      }
+    }
+  }
+
+  return pixels;
+}
+
+Uint8List _decodeNyquist(_ParsedBlurHash parsed, int width, int height) {
+  final numX = parsed.numX;
+  final numY = parsed.numY;
+  final colR = parsed.colR;
+  final colG = parsed.colG;
+  final colB = parsed.colB;
+
+  final mult = parsed.clipsToe ? 8 : 5;
+  final cw = min(width, max(16, numX * mult));
+  final ch = min(height, max(16, numY * mult));
+
+  // Fall back to full-resolution SIMD-Remez when target is small or 1px-thin
+  if (width < 2 || height < 2 || (width <= cw && height <= ch)) {
+    return _decodeSimdRemez(parsed, width, height);
+  }
+
+  final stepX = (width - 1) / (cw - 1);
+  final stepY = (height - 1) / (ch - 1);
+
+  final cosX = Float32List(cw * numX);
+  for (int cx = 0; cx < cw; cx++) {
+    final px = cx * stepX;
+    final base = cx * numX;
+    cosX[base] = 1.0;
+    for (int i = 1; i < numX; i++) {
+      cosX[base + i] = cos((pi * px * i) / width);
+    }
+  }
+
+  final rowR = Float32List(numX);
+  final rowG = Float32List(numX);
+  final rowB = Float32List(numX);
+  final coarse = Uint8List(cw * ch * 3);
+  int cp = 0;
+
+  for (int cy = 0; cy < ch; cy++) {
+    final py = cy * stepY;
+    for (int i = 0; i < numX; i++) {
+      rowR[i] = colR[i];
+      rowG[i] = colG[i];
+      rowB[i] = colB[i];
+    }
+    for (int j = 1; j < numY; j++) {
+      final by = cos((pi * py * j) / height);
+      final jOff = j * numX;
+      for (int i = 0; i < numX; i++) {
+        rowR[i] += colR[jOff + i] * by;
+        rowG[i] += colG[jOff + i] * by;
+        rowB[i] += colB[jOff + i] * by;
+      }
+    }
+    for (int cx = 0; cx < cw; cx++) {
+      final base = cx * numX;
+      double r = rowR[0];
+      double g = rowG[0];
+      double b = rowB[0];
+      for (int i = 1; i < numX; i++) {
+        final bx = cosX[base + i];
+        r += rowR[i] * bx;
+        g += rowG[i] * bx;
+        b += rowB[i] * bx;
+      }
+      coarse[cp++] = _remezLinearToSrgbScalar(r);
+      coarse[cp++] = _remezLinearToSrgbScalar(g);
+      coarse[cp++] = _remezLinearToSrgbScalar(b);
+    }
+  }
+
+  // Precompute horizontal fixed-point Q8 blend weights
+  final hIdx = Int32List(width);
+  final hW1 = Int32List(width);
+  final denX = width - 1;
+  for (int x = 0; x < width; x++) {
+    final num = x * (cw - 1);
+    int i0 = num ~/ denX;
+    int rem = num - i0 * denX;
+    if (i0 >= cw - 1) {
+      i0 = cw - 2;
+      rem = denX;
+    }
+    hIdx[x] = i0 * 3;
+    hW1[x] = ((rem << 8) + (denX >> 1)) ~/ denX;
+  }
+
+  // Separable horizontal upsample: cw -> width
+  final hBuf = Uint8List(ch * width * 3);
+  int hp = 0;
+  for (int cy = 0; cy < ch; cy++) {
+    final cRow = cy * cw * 3;
+    for (int x = 0; x < width; x++) {
+      final s0 = cRow + hIdx[x];
+      final w1 = hW1[x];
+      final w0 = 256 - w1;
+      hBuf[hp++] = (coarse[s0] * w0 + coarse[s0 + 3] * w1 + 128) >> 8;
+      hBuf[hp++] = (coarse[s0 + 1] * w0 + coarse[s0 + 4] * w1 + 128) >> 8;
+      hBuf[hp++] = (coarse[s0 + 2] * w0 + coarse[s0 + 5] * w1 + 128) >> 8;
+    }
+  }
+
+  // Separable vertical upsample: ch -> height (directly into RGBA8)
+  final pixels = Uint8List(width * height * 4);
+  final denY = height - 1;
+  final rowStride = width * 3;
+  int op = 0;
+  for (int y = 0; y < height; y++) {
+    final num = y * (ch - 1);
+    int i0 = num ~/ denY;
+    int rem = num - i0 * denY;
+    if (i0 >= ch - 1) {
+      i0 = ch - 2;
+      rem = denY;
+    }
+    final w1 = ((rem << 8) + (denY >> 1)) ~/ denY;
+    final w0 = 256 - w1;
+    int r0 = i0 * rowStride;
+    int r1 = r0 + rowStride;
+    for (int x = 0; x < width; x++) {
+      pixels[op++] = (hBuf[r0++] * w0 + hBuf[r1++] * w1 + 128) >> 8;
+      pixels[op++] = (hBuf[r0++] * w0 + hBuf[r1++] * w1 + 128) >> 8;
+      pixels[op++] = (hBuf[r0++] * w0 + hBuf[r1++] * w1 + 128) >> 8;
+      pixels[op++] = 255;
+    }
+  }
+
+  return pixels;
+}
+
+/// Optimized BlurHash decode implementation
 Future<Uint8List> optimizedBlurHashDecode({
   required String blurHash,
   required int width,
@@ -24,136 +437,21 @@ Future<Uint8List> optimizedBlurHashDecode({
   double punch = 1.0,
   BlurHashOptimizationMode optimizationMode = BlurHashOptimizationMode.standard,
 }) {
-  _validateBlurHash(blurHash);
-
-  final sizeFlag = _decode83(blurHash[0]);
-  final numY = (sizeFlag / 9).floor() + 1;
-  final numX = (sizeFlag % 9) + 1;
-
-  final quantisedMaximumValue = _decode83(blurHash[1]);
-  final maximumValue = (quantisedMaximumValue + 1) / 166;
-
-  // Preallocate colors array with fixed size
-  final colors = List<List<double>>.filled(numX * numY, [0, 0, 0]);
-
-  // Decode DC component (first component)
-  final dcValue = _decode83(blurHash.substring(2, 6));
-  colors[0] = _decodeDC(dcValue);
-
-  // Decode AC components (remaining components)
-  final adjustedPunch = maximumValue * punch;
-  for (var i = 1; i < colors.length; i++) {
-    final value = _decode83(blurHash.substring(4 + i * 2, 6 + i * 2));
-    colors[i] = _decodeAC(value, adjustedPunch);
+  if (optimizationMode == BlurHashOptimizationMode.none) {
+    return blurHashDecode(
+      blurHash: blurHash,
+      width: width,
+      height: height,
+      punch: punch,
+    );
   }
 
-  // Precalculate cosine values for x and y
-  final cosinesX = List<List<double>>.generate(
-    numX,
-    (i) => List<double>.generate(
-      width,
-      (x) => cos((pi * x * i) / width),
-    ),
-  );
-
-  final cosinesY = List<List<double>>.generate(
-    numY,
-    (j) => List<double>.generate(
-      height,
-      (y) => cos((pi * y * j) / height),
-    ),
-  );
-
-  final bytesPerRow = width * 4;
-  final pixels = Uint8List(bytesPerRow * height);
-
-  // Process image in chunks to improve cache locality
-  const chunkSize = 32;
-
-  // Process the image in tiles for better cache performance
-  for (int yChunk = 0; yChunk < height; yChunk += chunkSize) {
-    final yEnd = min(yChunk + chunkSize, height);
-
-    for (int xChunk = 0; xChunk < width; xChunk += chunkSize) {
-      final xEnd = min(xChunk + chunkSize, width);
-
-      for (int y = yChunk; y < yEnd; y++) {
-        int p = (y * width + xChunk) * 4;
-
-        for (int x = xChunk; x < xEnd; x++) {
-          var r = 0.0, g = 0.0, b = 0.0;
-
-          // Use precalculated cosine values
-          for (int j = 0; j < numY; j++) {
-            final cosY = cosinesY[j][y];
-
-            for (int i = 0; i < numX; i++) {
-              final basis = cosinesX[i][x] * cosY;
-              final color = colors[i + j * numX];
-
-              r += color[0] * basis;
-              g += color[1] * basis;
-              b += color[2] * basis;
-            }
-          }
-
-          // Convert linear RGB to sRGB space based on optimization mode
-          switch (optimizationMode) {
-            case BlurHashOptimizationMode.approximation:
-              pixels[p++] = _approximatedLinearTosRGB(r);
-              pixels[p++] = _approximatedLinearTosRGB(g);
-              pixels[p++] = _approximatedLinearTosRGB(b);
-              break;
-            case BlurHashOptimizationMode.standard:
-            case BlurHashOptimizationMode.none:
-              pixels[p++] = _linearTosRGB(r);
-              pixels[p++] = _linearTosRGB(g);
-              pixels[p++] = _linearTosRGB(b);
-              break;
-          }
-
-          pixels[p++] = 255; // Alpha is always 255
-        }
-      }
-    }
-  }
+  final parsed = _parseBlurHash(blurHash, punch);
+  final pixels = optimizationMode == BlurHashOptimizationMode.approximation
+      ? _decodeNyquist(parsed, width, height)
+      : _decodeSimdRemez(parsed, width, height);
 
   return Future.value(pixels);
-}
-
-// Create this once as a static variable
-final List<double> _sRGBLookupTable = _createSRGBLookupTable(256);
-
-List<double> _createSRGBLookupTable(int size) {
-  final table = List<double>.filled(size, 0);
-  for (int i = 0; i < size; i++) {
-    final v = i / (size - 1);
-    if (v <= 0.0031308) {
-      table[i] = v * 12.92;
-    } else {
-      table[i] = 1.055 * pow(v, 1 / 2.4) - 0.055;
-    }
-  }
-  return table;
-}
-
-int _approximatedLinearTosRGB(double value) {
-  final v = max(0.0, min(1.0, value));
-
-  // Find the closest indices in the lookup table
-  final pos = v * (_sRGBLookupTable.length - 1);
-  final idx = pos.floor();
-  final fract = pos - idx;
-
-  // Edge case for the maximum value
-  if (idx >= _sRGBLookupTable.length - 1) {
-    return (_sRGBLookupTable[_sRGBLookupTable.length - 1] * 255 + 0.5).toInt();
-  }
-
-  // Linear interpolation between the two closest values
-  final result =
-      _sRGBLookupTable[idx] * (1 - fract) + _sRGBLookupTable[idx + 1] * fract;
-  return (result * 255 + 0.5).toInt();
 }
 
 Future<Uint8List> blurHashDecode({
@@ -164,21 +462,21 @@ Future<Uint8List> blurHashDecode({
 }) {
   _validateBlurHash(blurHash);
 
-  final sizeFlag = _decode83(blurHash[0]);
-  final numY = (sizeFlag / 9).floor() + 1;
+  final sizeFlag = _decode83Range(blurHash, 0, 1);
+  final numY = (sizeFlag ~/ 9) + 1;
   final numX = (sizeFlag % 9) + 1;
 
-  final quantisedMaximumValue = _decode83(blurHash[1]);
+  final quantisedMaximumValue = _decode83Range(blurHash, 1, 2);
   final maximumValue = (quantisedMaximumValue + 1) / 166;
 
-  final colors = []..length = numX * numY;
+  final colors = List<List<double>>.filled(numX * numY, const [0, 0, 0]);
 
   for (var i = 0; i < colors.length; i++) {
     if (i == 0) {
-      final value = _decode83(blurHash.substring(2, 6));
+      final value = _decode83Range(blurHash, 2, 6);
       colors[i] = _decodeDC(value);
     } else {
-      final value = _decode83(blurHash.substring(4 + i * 2, 6 + i * 2));
+      final value = _decode83Range(blurHash, 4 + i * 2, 6 + i * 2);
       colors[i] = _decodeAC(value, maximumValue * punch);
     }
   }
@@ -203,13 +501,9 @@ Future<Uint8List> blurHashDecode({
         }
       }
 
-      final intR = _linearTosRGB(r);
-      final intG = _linearTosRGB(g);
-      final intB = _linearTosRGB(b);
-
-      pixels[p++] = intR;
-      pixels[p++] = intG;
-      pixels[p++] = intB;
+      pixels[p++] = _linearTosRGB(r);
+      pixels[p++] = _linearTosRGB(g);
+      pixels[p++] = _linearTosRGB(b);
       pixels[p++] = 255;
     }
   }
@@ -281,14 +575,7 @@ Future<ui.Image> _createBmp(Uint8List pixels, int width, int height) async {
   return frame.image;
 }
 
-double _sRGBToLinear(int value) {
-  final v = value / 255;
-  if (v <= 0.04045) {
-    return v / 12.92;
-  } else {
-    return pow((v + 0.055) / 1.055, 2.4) as double;
-  }
-}
+double _sRGBToLinear(int value) => _srgbToLinearTable[value & 255];
 
 int _linearTosRGB(double value) {
   final v = max(0, min(1, value));
@@ -304,8 +591,8 @@ void _validateBlurHash(String blurHash) {
     throw Exception('The blurhash string must be at least 6 characters');
   }
 
-  final sizeFlag = _decode83(blurHash[0]);
-  final numY = (sizeFlag / 9).floor() + 1;
+  final sizeFlag = _decode83Range(blurHash, 0, 1);
+  final numY = (sizeFlag ~/ 9) + 1;
   final numX = (sizeFlag % 9) + 1;
 
   if (blurHash.length != 4 + 2 * numX * numY) {
@@ -319,14 +606,16 @@ int _sign(double n) => (n < 0 ? -1 : 1);
 
 num _signPow(double val, double exp) => _sign(val) * pow(val.abs(), exp);
 
-int _decode83(String str) {
+@pragma('vm:prefer-inline')
+int _decode83Range(String str, int start, int end) {
   var value = 0;
-  final units = str.codeUnits;
-  final digits = _digitCharacters.codeUnits;
-  for (var i = 0; i < units.length; i++) {
-    final code = units.elementAt(i);
-    final digit = digits.indexOf(code);
-    if (digit == -1) {
+  for (var i = start; i < end; i++) {
+    final code = str.codeUnitAt(i);
+    if (code >= 128) {
+      throw ArgumentError.value(str, 'str');
+    }
+    final digit = _base83Lookup[code];
+    if (digit < 0) {
       throw ArgumentError.value(str, 'str');
     }
     value = value * 83 + digit;
@@ -349,7 +638,7 @@ List<double> _decodeAC(int value, double maximumValue) {
   final rgb = [
     _signPow((quantR - 9) / 9, 2.0) * maximumValue,
     _signPow((quantG - 9) / 9, 2.0) * maximumValue,
-    _signPow((quantB - 9) / 9, 2.0) * maximumValue
+    _signPow((quantB - 9) / 9, 2.0) * maximumValue,
   ];
 
   return rgb;
@@ -361,8 +650,15 @@ bool validateBlurhash(String blurhash) {
     return false;
   }
 
-  final sizeFlag = _decode83(blurhash[0]);
-  final y = ((sizeFlag / 9) + 1).floor();
+  final int sizeFlag;
+  try {
+    sizeFlag = _decode83Range(blurhash, 0, 1);
+  } on ArgumentError {
+    debugPrint('Blurhash contains invalid base83 character');
+    return false;
+  }
+
+  final y = (sizeFlag ~/ 9) + 1;
   final x = (sizeFlag % 9) + 1;
 
   if (blurhash.length != 4 + 2 * x * y) {
@@ -373,6 +669,3 @@ bool validateBlurhash(String blurhash) {
 
   return true;
 }
-
-const _digitCharacters =
-    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#\$%*+,-.:;=?@[]^_{|}~";

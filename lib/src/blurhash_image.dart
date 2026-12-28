@@ -10,10 +10,13 @@ class BlurHashImage extends ImageProvider<BlurHashImage> {
   /// Creates an object that decodes a [blurHash] as an image.
   ///
   /// The arguments must not be null.
-  const BlurHashImage(this.blurHash,
-      {this.decodingWidth = _DEFAULT_SIZE,
-      this.decodingHeight = _DEFAULT_SIZE,
-      this.scale = 1.0});
+  const BlurHashImage(
+    this.blurHash, {
+    this.decodingWidth = _DEFAULT_SIZE,
+    this.decodingHeight = _DEFAULT_SIZE,
+    this.scale = 1.0,
+    this.optimizationMode = BlurHashOptimizationMode.standard,
+  });
 
   /// The bytes to decode into an image.
   final String blurHash;
@@ -26,6 +29,9 @@ class BlurHashImage extends ImageProvider<BlurHashImage> {
 
   /// Decoding definition
   final int decodingHeight;
+
+  /// The optimization mode to use for decoding
+  final BlurHashOptimizationMode optimizationMode;
 
   @override
   Future<BlurHashImage> obtainKey(ImageConfiguration configuration) =>
@@ -43,6 +49,7 @@ class BlurHashImage extends ImageProvider<BlurHashImage> {
       blurHash: blurHash,
       width: decodingWidth,
       height: decodingHeight,
+      optimizationMode: optimizationMode,
     );
     return ImageInfo(image: image, scale: key.scale);
   }
@@ -52,10 +59,19 @@ class BlurHashImage extends ImageProvider<BlurHashImage> {
       ? false
       : other is BlurHashImage &&
           other.blurHash == blurHash &&
-          other.scale == scale;
+          other.scale == scale &&
+          other.decodingWidth == decodingWidth &&
+          other.decodingHeight == decodingHeight &&
+          other.optimizationMode == optimizationMode;
 
   @override
-  int get hashCode => Object.hash(blurHash.hashCode, scale);
+  int get hashCode => Object.hash(
+        blurHash,
+        scale,
+        decodingWidth,
+        decodingHeight,
+        optimizationMode,
+      );
 
   @override
   String toString() => '$runtimeType($blurHash, scale: $scale)';

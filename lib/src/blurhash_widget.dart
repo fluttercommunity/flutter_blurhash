@@ -25,7 +25,7 @@ class BlurHash extends StatefulWidget {
     this.httpHeaders = const {},
     this.curve = Curves.easeOut,
     this.errorBuilder,
-    this.optimizationMode = BlurHashOptimizationMode.none,
+    this.optimizationMode = BlurHashOptimizationMode.standard,
   })  : assert(decodingWidth > 0),
         assert(decodingHeight != 0),
         super(key: key);

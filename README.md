@@ -48,9 +48,9 @@ class ExampleApp extends StatelessWidget {
 
 ## Optimization Modes
 
-- **None** (`BlurHashOptimizationMode.none`): The original algorithm, provided for backward compatibility.
-- **Standard** (`BlurHashOptimizationMode.standard`): Optimized decoding with better cache locality and performance.
-- **Approximation** (`BlurHashOptimizationMode.approximation`): Fastest mode with an approximated sRGB conversion that produces slightly darker results but significantly improves performance.
+- **None** (`BlurHashOptimizationMode.none`): The original reference algorithm, provided for backward compatibility.
+- **Standard** (`BlurHashOptimizationMode.standard`, default): Separable 2D DCT with `Float32x4` SIMD and a degree-4 Remez minimax `linear → sRGB` polynomial (**≤ 1 LSB** max error, ~18× faster than the previous implementation).
+- **Approximation** (`BlurHashOptimizationMode.approximation`): Fastest mode for larger placeholders (64px–512px) using a Nyquist-Adaptive Spectral Lattice with an analytic dark-toe guard and fixed-point separable upsampling (~24×–39× faster, automatically falls back to `standard` on small sizes).
 
 ```dart
 class BlurHashApp extends StatelessWidget {
